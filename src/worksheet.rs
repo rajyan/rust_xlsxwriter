@@ -1361,11 +1361,35 @@ use std::mem;
 use std::sync::{Arc, Mutex, RwLock};
 use std::{cmp, fmt};
 
-#[cfg(feature = "constant_memory")]
-use std::io::BufWriter;
+#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
+pub(crate) type TempWriter = std::io::BufWriter<std::fs::File>;
+#[cfg(feature = "streaming")]
+pub(crate) type TempWriter = std::io::BufWriter<ZipSink>;
 
-#[cfg(feature = "constant_memory")]
-use std::fs::File;
+#[cfg(feature = "streaming")]
+pub(crate) type StreamZip =
+    Arc<Mutex<Option<zip::ZipWriter<zip::write::StreamWriter<Box<dyn Write + Send>>>>>>;
+
+#[cfg(feature = "streaming")]
+pub(crate) struct ZipSink(pub(crate) StreamZip);
+
+#[cfg(feature = "streaming")]
+impl Write for ZipSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("zip writer lock poisoned"))?;
+        let zip = guard
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("streaming already finished"))?;
+        zip.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(feature = "rust_decimal")]
 use rust_decimal::prelude::{Decimal, ToPrimitive};
@@ -1534,6 +1558,8 @@ pub struct Worksheet {
     pub(crate) vml_shape_id: u32,
     pub(crate) is_chartsheet: bool,
     pub(crate) use_constant_memory: bool,
+    pub(crate) use_streaming: bool,
+    pub(crate) stream_header_written: bool,
     pub(crate) use_inline_strings: bool,
     pub(crate) current_row: RowNum,
     pub(crate) workbook_xf_indices: Arc<RwLock<HashMap<Format, u32>>>,
@@ -1655,7 +1681,7 @@ pub struct Worksheet {
     max_autofit_row: RowNum,
 
     #[cfg(feature = "constant_memory")]
-    pub(crate) file_writer: Option<BufWriter<File>>,
+    pub(crate) file_writer: Option<TempWriter>,
 
     #[cfg(feature = "constant_memory")]
     write_ahead: BTreeMap<RowNum, BTreeMap<ColNum, CellType>>,
@@ -1901,6 +1927,8 @@ impl Worksheet {
             background_relationships: vec![],
             is_chartsheet: false,
             use_constant_memory: false,
+            use_streaming: false,
+            stream_header_written: false,
             use_inline_strings: false,
             has_sheet_data: false,
             current_row: 0,
@@ -18776,6 +18804,9 @@ impl Worksheet {
 
     // Write the <dimension> element.
     fn write_dimension(&mut self) {
+        if self.use_streaming {
+            return;
+        }
         let mut attributes = vec![];
         let mut range = "A1".to_string();
 
@@ -19767,10 +19798,25 @@ impl Worksheet {
 
     // Get the temporary file writer used for "constant memory" mode.
     #[cfg(feature = "constant_memory")]
-    pub(crate) fn file_writer(&mut self) -> &mut BufWriter<File> {
+    pub(crate) fn file_writer(&mut self) -> &mut TempWriter {
         self.file_writer
             .as_mut()
             .expect("constant memory worksheets required a temp file")
+    }
+
+    // Write the part of the worksheet XML before the cell data, once, at the
+    // start of the zip entry of a streaming worksheet.
+    #[cfg(feature = "streaming")]
+    pub(crate) fn write_stream_header(&mut self) {
+        if !self.use_streaming || self.stream_header_written {
+            return;
+        }
+        self.stream_header_written = true;
+        xmlwriter::reset(&mut self.writer);
+        self.assemble_xml_file_start();
+        let header = std::mem::take(self.writer.get_mut());
+        self.writer.set_position(0);
+        let _ = self.file_writer().write_all(&header);
     }
 
     // Flush the last row of constant memory data, the write-ahead cache and any
@@ -19844,6 +19890,9 @@ impl Worksheet {
     #[allow(clippy::too_many_lines)]
     #[cfg(feature = "constant_memory")]
     fn flush_data_row(&mut self, next_row: RowNum) {
+        #[cfg(feature = "streaming")]
+        self.write_stream_header();
+
         let current_row = self.current_row;
 
         // Swap out the worksheet data structures so we can iterate over them and

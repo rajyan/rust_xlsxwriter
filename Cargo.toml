@@ -59,6 +59,10 @@ jiff = ["dep:jiff"]
 # to a minimum when writing large files.
 constant_memory = ["dep:tempfile"]
 
+# `streaming`: Experimental. Write the rows of a streaming worksheet into the
+# output as they are completed, see `Workbook::start_streaming()`.
+streaming = ["constant_memory"]
+
 # `enhanced_autofit`: This features provides autofit support for formatted
 # numbers via the `ssfmt` crate.
 enhanced_autofit = ["dep:ssfmt"]

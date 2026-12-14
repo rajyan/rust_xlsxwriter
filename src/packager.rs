@@ -43,7 +43,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 
-#[cfg(feature = "constant_memory")]
+#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
 use std::io::{BufReader, Seek};
 
 use std::sync::{Arc, Mutex};
@@ -74,6 +74,19 @@ use crate::workbook::Workbook;
 use crate::worksheet::Worksheet;
 use crate::{xmlwriter, Comment, DocProperties, Visible, NUM_IMAGE_FORMATS};
 
+// Zip options used for the XML files in the xlsx container.
+pub(crate) fn zip_file_options(
+    use_large_file: bool,
+    compression_level: Option<i64>,
+) -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(compression_level)
+        .unix_permissions(0o600)
+        .last_modified_time(DateTime::default())
+        .large_file(use_large_file)
+}
+
 // Packager struct to assemble the xlsx file.
 pub struct Packager<W: Write> {
     zip: ZipWriter<StreamWriter<W>>,
@@ -93,13 +106,16 @@ impl<W: Write + Send> Packager<W> {
         compression_level: Option<i64>,
     ) -> Packager<W> {
         let zip = zip::ZipWriter::new_stream(writer);
+        Self::from_zip(zip, use_large_file, compression_level)
+    }
 
-        let zip_options = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(compression_level)
-            .unix_permissions(0o600)
-            .last_modified_time(DateTime::default())
-            .large_file(use_large_file);
+    // Create a Packager around a zip writer that already has entries in it.
+    pub(crate) fn from_zip(
+        zip: ZipWriter<StreamWriter<W>>,
+        use_large_file: bool,
+        compression_level: Option<i64>,
+    ) -> Packager<W> {
+        let zip_options = zip_file_options(use_large_file, compression_level);
 
         // Binary files, such as images, are stored uncompressed. These options
         // are copied from the deflate options above, so clear the compression
@@ -482,6 +498,11 @@ impl<W: Write + Send> Packager<W> {
         worksheet: &mut Worksheet,
         index: usize,
     ) -> Result<(), XlsxError> {
+        // Streaming worksheets were already written into their own zip entry.
+        if worksheet.use_streaming {
+            return Ok(());
+        }
+
         let filename = format!("xl/worksheets/sheet{index}.xml");
         self.zip.start_file(filename, self.zip_options)?;
 
@@ -498,10 +519,13 @@ impl<W: Write + Send> Packager<W> {
                 // We also need to flush the last remaining row.
                 worksheet.flush_last_row();
 
-                let file_writer = worksheet.file_writer();
-                file_writer.rewind().unwrap();
-                let mut reader = BufReader::new(file_writer.get_ref());
-                std::io::copy(&mut reader, &mut self.zip)?;
+                #[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
+                {
+                    let file_writer = worksheet.file_writer();
+                    file_writer.rewind().unwrap();
+                    let mut reader = BufReader::new(file_writer.get_ref());
+                    std::io::copy(&mut reader, &mut self.zip)?;
+                }
             }
 
             // Section 3. In memory metadata at end of the file.

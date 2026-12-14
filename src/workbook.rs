@@ -227,7 +227,7 @@ use zip::ZipArchive;
 #[cfg(feature = "constant_memory")]
 use tempfile::tempfile_in;
 
-#[cfg(feature = "constant_memory")]
+#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
 use std::io::BufWriter;
 
 #[cfg(feature = "constant_memory")]
@@ -369,6 +369,9 @@ pub struct Workbook {
 
     #[cfg(feature = "constant_memory")]
     tempdir: Option<PathBuf>,
+
+    #[cfg(feature = "streaming")]
+    stream_zip: Option<crate::worksheet::StreamZip>,
 }
 
 impl Default for Workbook {
@@ -465,6 +468,9 @@ impl Workbook {
 
             #[cfg(feature = "constant_memory")]
             tempdir: None,
+
+            #[cfg(feature = "streaming")]
+            stream_zip: None,
         }
     }
 
@@ -2681,11 +2687,19 @@ impl Workbook {
     // worksheets. This uses the directory set by `set_tempdir()`, if any, or
     // else the default `std::env::temp_dir()` directory.
     #[cfg(feature = "constant_memory")]
-    fn new_tempfile_writer(&self) -> Result<BufWriter<File>, XlsxError> {
-        let tempdir = self.tempdir.clone().unwrap_or_else(std::env::temp_dir);
-        let file = Self::create_tempfile(&tempdir)?;
-
-        Ok(BufWriter::new(file))
+    fn new_tempfile_writer(&self) -> Result<crate::worksheet::TempWriter, XlsxError> {
+        #[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
+        {
+            let tempdir = self.tempdir.clone().unwrap_or_else(std::env::temp_dir);
+            let file = Self::create_tempfile(&tempdir)?;
+            Ok(BufWriter::new(file))
+        }
+        #[cfg(feature = "streaming")]
+        {
+            Err(XlsxError::ParameterError(
+                "temp file worksheets aren't available in this experimental build".to_string(),
+            ))
+        }
     }
 
     // Create a temporary file in a directory and map any IO error to a
@@ -4024,4 +4038,108 @@ pub enum CalculationMode {
     /// for formulas in Data Tables (What-If analysis tables, not worksheet
     /// tables).
     Partial,
+}
+
+// Experimental streaming mode.
+#[cfg(feature = "streaming")]
+impl Workbook {
+    /// Start writing the xlsx file to `writer` while worksheet rows are added.
+    pub fn start_streaming<W: Write + Send + 'static>(&mut self, writer: W) {
+        let writer: Box<dyn Write + Send> = Box::new(writer);
+        let zip = zip::ZipWriter::new_stream(writer);
+        self.stream_zip = Some(Arc::new(Mutex::new(Some(zip))));
+    }
+
+    /// Add a worksheet whose rows are written into the output as they are
+    /// completed. The same restrictions as "constant memory" mode apply, and
+    /// column and view settings must be made before the first row is written.
+    pub fn add_worksheet_with_streaming(&mut self) -> Result<&mut Worksheet, XlsxError> {
+        let Some(stream_zip) = self.stream_zip.clone() else {
+            return Err(XlsxError::ParameterError(
+                "start_streaming() must be called first".to_string(),
+            ));
+        };
+        if self
+            .worksheets
+            .iter()
+            .any(|worksheet| worksheet.use_streaming)
+        {
+            return Err(XlsxError::ParameterError(
+                "only one streaming worksheet is supported".to_string(),
+            ));
+        }
+
+        let sheet_index = self.worksheets.iter().filter(|w| !w.is_chartsheet).count() + 1;
+        {
+            let mut guard = stream_zip
+                .lock()
+                .map_err(|_| XlsxError::ParameterError("zip writer lock poisoned".to_string()))?;
+            let zip = guard.as_mut().ok_or_else(|| {
+                XlsxError::ParameterError("streaming already finished".to_string())
+            })?;
+            zip.start_file(
+                format!("xl/worksheets/sheet{sheet_index}.xml"),
+                crate::packager::zip_file_options(self.use_large_file, self.zip_compression_level),
+            )?;
+        }
+
+        let name = format!("Sheet{}", self.num_worksheets + 1);
+        self.num_worksheets += 1;
+
+        let mut worksheet = Worksheet::new();
+        worksheet.set_name(&name)?;
+        self.initialize_default_format(&mut worksheet);
+
+        worksheet.file_writer = Some(std::io::BufWriter::with_capacity(
+            64 * 1024,
+            crate::worksheet::ZipSink(stream_zip),
+        ));
+        worksheet.use_inline_strings = true;
+        worksheet.use_constant_memory = true;
+        worksheet.use_streaming = true;
+        worksheet.workbook_xf_indices = Arc::clone(&self.xf_indices);
+        worksheet.has_workbook_global_xfs = true;
+        if self.worksheets.is_empty() {
+            worksheet.set_active(true);
+        }
+
+        self.worksheets.push(worksheet);
+        let worksheet = self.worksheets.last_mut().unwrap();
+
+        Ok(worksheet)
+    }
+
+    /// Finish the streaming worksheet and write the rest of the xlsx file.
+    pub fn finish_streaming(&mut self) -> Result<(), XlsxError> {
+        let stream_zip = self.stream_zip.take().ok_or_else(|| {
+            XlsxError::ParameterError("start_streaming() must be called first".to_string())
+        })?;
+        let package_options = self.prepare_save()?;
+
+        for worksheet in &mut self.worksheets {
+            if !worksheet.use_streaming {
+                continue;
+            }
+            worksheet.write_stream_header();
+            worksheet.flush_last_row();
+            xmlwriter::reset(&mut worksheet.writer);
+            worksheet.assemble_xml_file_end();
+            let tail = std::mem::take(worksheet.writer.get_mut());
+            worksheet.writer.set_position(0);
+            if let Some(mut sink) = worksheet.file_writer.take() {
+                sink.write_all(&tail)?;
+                sink.flush()?;
+            }
+        }
+
+        let zip = stream_zip
+            .lock()
+            .map_err(|_| XlsxError::ParameterError("zip writer lock poisoned".to_string()))?
+            .take()
+            .ok_or_else(|| XlsxError::ParameterError("streaming already finished".to_string()))?;
+        let packager = Packager::from_zip(zip, self.use_large_file, self.zip_compression_level);
+        packager.assemble_file(self, &package_options)?;
+
+        Ok(())
+    }
 }
