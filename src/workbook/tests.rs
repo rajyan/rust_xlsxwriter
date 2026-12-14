@@ -569,6 +569,24 @@ mod streaming_tests {
         }
     }
 
+    struct FailingWriter {
+        remaining: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.remaining {
+                return Err(std::io::Error::other("connection closed"));
+            }
+            self.remaining -= buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     // The parts of an xlsx file, without the creation time and the used range
     // that streaming worksheets don't write.
     fn xlsx_parts(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, XlsxError> {
@@ -690,6 +708,24 @@ mod streaming_tests {
 
         workbook.finish_streaming()?;
         assert!(xlsx_parts(&output.bytes())?.contains_key("xl/worksheets/sheet3.xml"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_output_error() -> Result<(), XlsxError> {
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(FailingWriter { remaining: 10_000 })?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+
+        let mut error = None;
+        for row in 0..100_000 {
+            if let Err(e) = worksheet.write_number(row, 0, f64::from(row)) {
+                error = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(error, Some(XlsxError::IoError(_))));
+        assert!(workbook.finish_streaming().is_err());
         Ok(())
     }
 

@@ -40,7 +40,7 @@ where
     write!(writer, "<{tag}").expect(XML_WRITE_ERROR);
 
     for attribute in attributes {
-        attribute.write_to(writer);
+        attribute.write_to(writer).expect(XML_WRITE_ERROR);
     }
 
     writer.write_all(b">").expect(XML_WRITE_ERROR);
@@ -52,6 +52,45 @@ pub(crate) fn xml_end_tag<W: Write>(writer: &mut W, tag: &str) {
 }
 
 // Write an empty XML tag that has no attributes.
+#[cfg(feature = "constant_memory")]
+pub(crate) fn try_xml_start_tag<W, T>(
+    writer: &mut W,
+    tag: &str,
+    attributes: &[T],
+) -> std::io::Result<()>
+where
+    W: Write,
+    T: IntoAttribute,
+{
+    write!(writer, "<{tag}")?;
+    for attribute in attributes {
+        attribute.write_to(writer)?;
+    }
+    writer.write_all(b">")
+}
+
+#[cfg(feature = "constant_memory")]
+pub(crate) fn try_xml_empty_tag<W, T>(
+    writer: &mut W,
+    tag: &str,
+    attributes: &[T],
+) -> std::io::Result<()>
+where
+    W: Write,
+    T: IntoAttribute,
+{
+    write!(writer, "<{tag}")?;
+    for attribute in attributes {
+        attribute.write_to(writer)?;
+    }
+    writer.write_all(b"/>")
+}
+
+#[cfg(feature = "constant_memory")]
+pub(crate) fn try_xml_end_tag<W: Write>(writer: &mut W, tag: &str) -> std::io::Result<()> {
+    write!(writer, "</{tag}>")
+}
+
 pub(crate) fn xml_empty_tag_only<W: Write>(writer: &mut W, tag: &str) {
     write!(writer, "<{tag}/>").expect(XML_WRITE_ERROR);
 }
@@ -65,7 +104,7 @@ where
     write!(writer, "<{tag}").expect(XML_WRITE_ERROR);
 
     for attribute in attributes {
-        attribute.write_to(writer);
+        attribute.write_to(writer).expect(XML_WRITE_ERROR);
     }
 
     writer.write_all(b"/>").expect(XML_WRITE_ERROR);
@@ -90,7 +129,7 @@ where
     write!(writer, "<{tag}").expect(XML_WRITE_ERROR);
 
     for attribute in attributes {
-        attribute.write_to(writer);
+        attribute.write_to(writer).expect(XML_WRITE_ERROR);
     }
 
     write!(writer, ">{}</{}>", escape_xml_data(data), tag).expect(XML_WRITE_ERROR);
@@ -405,25 +444,25 @@ fn escape_literal_escapes<'a>(original: &'a str, prefix: &str) -> Cow<'a, str> {
 // -----------------------------------------------------------------------
 
 pub(crate) trait IntoAttribute {
-    fn write_to<W>(&self, writer: &mut W)
+    fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
     where
         W: Write;
 }
 
 impl IntoAttribute for (&str, &str) {
-    fn write_to<W>(&self, writer: &mut W)
+    fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
     where
         W: Write,
     {
-        write!(writer, r#" {}="{}""#, self.0, escape_attributes(self.1)).expect(XML_WRITE_ERROR);
+        write!(writer, r#" {}="{}""#, self.0, escape_attributes(self.1))
     }
 }
 
 impl IntoAttribute for (&str, String) {
-    fn write_to<W>(&self, writer: &mut W)
+    fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
     where
         W: Write,
     {
-        write!(writer, r#" {}="{}""#, self.0, escape_attributes(&self.1)).expect(XML_WRITE_ERROR);
+        write!(writer, r#" {}="{}""#, self.0, escape_attributes(&self.1))
     }
 }

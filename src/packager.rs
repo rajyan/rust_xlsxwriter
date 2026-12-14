@@ -517,7 +517,7 @@ impl<W: Write + Send> Packager<W> {
             {
                 // Section 2. On disk cell data.
                 // We also need to flush the last remaining row.
-                worksheet.flush_last_row();
+                worksheet.flush_last_row()?;
 
                 match worksheet.file_writer() {
                     crate::worksheet::RowWriter::TempFile(file_writer) => {

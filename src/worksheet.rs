@@ -1443,6 +1443,10 @@ use crate::xmlwriter::{
     xml_end_tag, xml_formula_element_only, xml_raw_string, xml_start_tag, xml_start_tag_only,
     XML_WRITE_ERROR,
 };
+
+#[cfg(feature = "constant_memory")]
+use crate::xmlwriter::{try_xml_empty_tag, try_xml_end_tag, try_xml_start_tag};
+
 use crate::{
     utility, xmlwriter, Button, Chart, ChartEmptyCells, ChartRangeCacheData,
     ChartRangeCacheDataType, Color, ConditionalFormat, DataValidation, DataValidationErrorStyle,
@@ -15865,7 +15869,7 @@ impl Worksheet {
             CellType::Number { number, xf_index }
         };
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -15929,7 +15933,7 @@ impl Worksheet {
             self.has_local_string_table = true;
         }
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -15985,7 +15989,7 @@ impl Worksheet {
             string_id,
         };
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         if !self.use_inline_strings {
             self.has_local_string_table = true;
@@ -16032,7 +16036,7 @@ impl Worksheet {
             result,
         };
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -16096,7 +16100,7 @@ impl Worksheet {
             range: range.into_boxed_str(),
         };
 
-        self.insert_cell(first_row, first_col, cell);
+        self.insert_cell(first_row, first_col, cell)?;
 
         // Pad out the rest of the range with 0 result cells. We split this into
         // the first row and subsequent rows to allow us to handle "constant
@@ -16145,7 +16149,7 @@ impl Worksheet {
         // Create the appropriate cell type to hold the data.
         let cell = CellType::Blank { xf_index };
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -16172,7 +16176,7 @@ impl Worksheet {
         // Create the appropriate cell type to hold the data.
         let cell = CellType::Boolean { boolean, xf_index };
 
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -16269,7 +16273,7 @@ impl Worksheet {
         };
 
         // Store the cell error value.
-        self.insert_cell(row, col, cell);
+        self.insert_cell(row, col, cell)?;
 
         Ok(self)
     }
@@ -16342,14 +16346,15 @@ impl Worksheet {
     }
 
     // Insert a cell value into the worksheet data table structure.
-    fn insert_cell(&mut self, row: RowNum, col: ColNum, cell: CellType) {
+    #[cfg_attr(not(feature = "constant_memory"), allow(clippy::unnecessary_wraps))]
+    fn insert_cell(&mut self, row: RowNum, col: ColNum, cell: CellType) -> Result<(), XlsxError> {
         if self.use_constant_memory {
             #[cfg(feature = "constant_memory")]
             {
                 #[cfg(feature = "streaming")]
                 if self.stream_tail_hash.is_some() {
                     eprintln!("Ignoring write to row {row} of a closed streaming worksheet.");
-                    return;
+                    return Ok(());
                 }
 
                 // Ignore already flushed/written rows.
@@ -16357,7 +16362,7 @@ impl Worksheet {
                     eprintln!(
                         "Ignoring write to previously written row {row} in 'constant memory' mode."
                     );
-                    return;
+                    return Ok(());
                 }
 
                 // If this is a new row then either buffer the data when writing
@@ -16366,10 +16371,10 @@ impl Worksheet {
                     if self.is_writing_ahead {
                         // Store cell in the write-ahead buffer.
                         Self::insert_cell_to_table(row, col, cell, &mut self.write_ahead);
-                        return;
+                        return Ok(());
                     }
 
-                    self.flush_to_row(row);
+                    self.flush_to_row(row)?;
                 }
 
                 // Store new constant memory data in the current row of the data table.
@@ -16379,6 +16384,8 @@ impl Worksheet {
             // In standard-memory mode all cell data is stored.
             Self::insert_cell_to_table(row, col, cell, &mut self.data_table);
         }
+
+        Ok(())
     }
 
     // Add a cell to one of the data tables.
@@ -19737,7 +19744,8 @@ impl Worksheet {
                             col_name,
                             *number,
                             xf_index,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::String {
@@ -19758,7 +19766,8 @@ impl Worksheet {
                                 col_name,
                                 *string_id,
                                 xf_index,
-                            );
+                            )
+                            .expect(XML_WRITE_ERROR);
                         }
                     }
 
@@ -19771,7 +19780,8 @@ impl Worksheet {
                             col_name,
                             string,
                             *xf_index,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::Formula {
@@ -19787,7 +19797,8 @@ impl Worksheet {
                             formula,
                             xf_index,
                             result,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::ArrayFormula {
@@ -19807,12 +19818,14 @@ impl Worksheet {
                             result,
                             *is_dynamic,
                             range,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::Blank { xf_index } => {
                         let xf_index = self.get_cell_xf_index(*xf_index, row_options, col_num);
-                        Self::write_blank_cell(&mut self.writer, row_num + 1, col_name, xf_index);
+                        Self::write_blank_cell(&mut self.writer, row_num + 1, col_name, xf_index)
+                            .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::Boolean { boolean, xf_index } => {
@@ -19823,7 +19836,8 @@ impl Worksheet {
                             col_name,
                             *boolean,
                             xf_index,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
 
                     CellType::Error { value, xf_index } => {
@@ -19835,7 +19849,8 @@ impl Worksheet {
                             col_name,
                             image_id,
                             xf_index,
-                        );
+                        )
+                        .expect(XML_WRITE_ERROR);
                     }
                 }
             }
@@ -19858,14 +19873,15 @@ impl Worksheet {
     // Write the part of the worksheet XML before the cell data, once, at the
     // start of the zip entry of a streaming worksheet.
     #[cfg(feature = "streaming")]
-    pub(crate) fn write_stream_header(&mut self) {
+    pub(crate) fn write_stream_header(&mut self) -> Result<(), XlsxError> {
         if !self.use_streaming || self.stream_header_written {
-            return;
+            return Ok(());
         }
         self.stream_header_written = true;
         let header = self.assemble_stream_header();
-        let _ = self.file_writer().write_all(&header);
+        self.file_writer().write_all(&header)?;
         self.stream_header_hash = Self::stream_hash(&header);
+        Ok(())
     }
 
     #[cfg(feature = "streaming")]
@@ -19898,8 +19914,8 @@ impl Worksheet {
     // the writer, so that the next zip entry can be started.
     #[cfg(feature = "streaming")]
     pub(crate) fn close_stream(&mut self) -> Result<(), XlsxError> {
-        self.write_stream_header();
-        self.flush_last_row();
+        self.write_stream_header()?;
+        self.flush_last_row()?;
         let tail = self.assemble_stream_tail();
         if let Some(mut writer) = self.file_writer.take() {
             writer.write_all(&tail)?;
@@ -19940,7 +19956,7 @@ impl Worksheet {
     // Flush the last row of constant memory data, the write-ahead cache and any
     // modified rows.
     #[cfg(feature = "constant_memory")]
-    pub(crate) fn flush_last_row(&mut self) {
+    pub(crate) fn flush_last_row(&mut self) -> Result<(), XlsxError> {
         // First find any write ahead cached rows.
         let mut remaining_rows: Vec<_> = self.write_ahead.keys().copied().collect();
 
@@ -19961,7 +19977,7 @@ impl Worksheet {
             || self.changed_rows.contains_key(&current_row);
 
         if remaining_rows.is_empty() && !has_current_row {
-            return;
+            return Ok(());
         }
 
         // Add an extra row so that the last remaining row is written, since
@@ -19972,13 +19988,15 @@ impl Worksheet {
 
         // Flush all the remaining rows.
         for remaining_row in remaining_rows {
-            self.flush_data_row(remaining_row);
+            self.flush_data_row(remaining_row)?;
         }
+
+        Ok(())
     }
 
     // Flush all constant memory data up to the next target row.
     #[cfg(feature = "constant_memory")]
-    fn flush_to_row(&mut self, next_row: RowNum) {
+    fn flush_to_row(&mut self, next_row: RowNum) -> Result<(), XlsxError> {
         // First find any write ahead cached rows.
         let mut intermediate_rows: Vec<_> = self
             .write_ahead
@@ -19998,23 +20016,23 @@ impl Worksheet {
         intermediate_rows.dedup();
 
         for intermediate_row in intermediate_rows {
-            self.flush_data_row(intermediate_row);
+            self.flush_data_row(intermediate_row)?;
         }
 
-        self.flush_data_row(next_row);
+        self.flush_data_row(next_row)
     }
 
     // Write out all the row and cell data in the constant memory data table.
     #[allow(clippy::too_many_lines)]
     #[cfg(feature = "constant_memory")]
-    fn flush_data_row(&mut self, next_row: RowNum) {
+    fn flush_data_row(&mut self, next_row: RowNum) -> Result<(), XlsxError> {
         // Write the worksheet header just before the first row with content,
         // so that an empty leading row doesn't close <sheetData>.
         #[cfg(feature = "streaming")]
         if self.data_table.contains_key(&self.current_row)
             || self.changed_rows.contains_key(&self.current_row)
         {
-            self.write_stream_header();
+            self.write_stream_header()?;
         }
 
         let current_row = self.current_row;
@@ -20030,9 +20048,11 @@ impl Worksheet {
 
         // If there is no column data then only the <row> metadata needs updating.
         let Some(columns) = temp_table.get(&current_row) else {
-            if row_options.is_some() {
-                self.write_constant_table_row(current_row, row_options, false);
-            }
+            let result = if row_options.is_some() {
+                self.write_constant_table_row(current_row, row_options, false)
+            } else {
+                Ok(())
+            };
 
             mem::swap(&mut temp_changed_rows, &mut self.changed_rows);
 
@@ -20043,11 +20063,35 @@ impl Worksheet {
             }
             self.current_row = next_row;
 
-            return;
+            return Ok(result?);
         };
 
         // The row has data. Write it out cell by cell.
-        self.write_constant_table_row(current_row, row_options, true);
+        let result = self.write_constant_row_cells(current_row, columns, row_options);
+
+        // Swap back in changed rows data.
+        mem::swap(&mut temp_changed_rows, &mut self.changed_rows);
+
+        // Replace the "current" row with one from the write ahead buffer. Or
+        // else it defaults to the new clean buffer created above.
+        if let Some(columns) = self.write_ahead.remove(&next_row) {
+            self.data_table.insert(next_row, columns);
+        }
+        self.current_row = next_row;
+
+        Ok(result?)
+    }
+
+    // Write a constant memory row that has cell data.
+    #[allow(clippy::too_many_lines)]
+    #[cfg(feature = "constant_memory")]
+    fn write_constant_row_cells(
+        &mut self,
+        current_row: RowNum,
+        columns: &BTreeMap<ColNum, CellType>,
+        row_options: Option<&RowOptions>,
+    ) -> std::io::Result<()> {
+        self.write_constant_table_row(current_row, row_options, true)?;
         for (&col_num, cell) in columns {
             let col_name = if col_num < 26 {
                 &COLUMN_LETTERS[col_num as usize..(col_num + 1) as usize]
@@ -20064,7 +20108,7 @@ impl Worksheet {
                         col_name,
                         *number,
                         xf_index,
-                    );
+                    )?;
                 }
 
                 CellType::String {
@@ -20080,7 +20124,7 @@ impl Worksheet {
                             col_name,
                             *string_id,
                             xf_index,
-                        );
+                        )?;
                     }
                 }
 
@@ -20094,7 +20138,7 @@ impl Worksheet {
                         col_name,
                         string,
                         xf_index,
-                    );
+                    )?;
                 }
 
                 CellType::InlineString {
@@ -20107,7 +20151,7 @@ impl Worksheet {
                         col_name,
                         string,
                         xf_index,
-                    );
+                    )?;
                 }
 
                 CellType::Formula {
@@ -20123,7 +20167,7 @@ impl Worksheet {
                         formula,
                         xf_index,
                         result,
-                    );
+                    )?;
                 }
 
                 CellType::ArrayFormula {
@@ -20143,12 +20187,17 @@ impl Worksheet {
                         result,
                         *is_dynamic,
                         range,
-                    );
+                    )?;
                 }
 
                 CellType::Blank { xf_index } => {
                     let xf_index = self.get_cell_xf_index(*xf_index, row_options, col_num);
-                    Self::write_blank_cell(self.file_writer(), current_row + 1, col_name, xf_index);
+                    Self::write_blank_cell(
+                        self.file_writer(),
+                        current_row + 1,
+                        col_name,
+                        xf_index,
+                    )?;
                 }
 
                 CellType::Boolean { boolean, xf_index } => {
@@ -20160,7 +20209,7 @@ impl Worksheet {
                         col_name,
                         *boolean,
                         xf_index,
-                    );
+                    )?;
                 }
 
                 CellType::Error { value, xf_index } => {
@@ -20172,21 +20221,11 @@ impl Worksheet {
                         col_name,
                         image_id,
                         xf_index,
-                    );
+                    )?;
                 }
             }
         }
-        xml_end_tag(self.file_writer(), "row");
-
-        // Swap back in changed rows data.
-        mem::swap(&mut temp_changed_rows, &mut self.changed_rows);
-
-        // Replace the "current" row with one from the write ahead buffer. Or
-        // else it defaults to the new clean buffer created above.
-        if let Some(columns) = self.write_ahead.remove(&next_row) {
-            self.data_table.insert(next_row, columns);
-        }
-        self.current_row = next_row;
+        try_xml_end_tag(self.file_writer(), "row")
     }
 
     // Calculate the "spans" attribute of the <row> tag. This is an xlsx
@@ -20312,7 +20351,7 @@ impl Worksheet {
         row_num: RowNum,
         row_options: Option<&RowOptions>,
         has_data: bool,
-    ) {
+    ) -> std::io::Result<()> {
         let row_num = (row_num + 1).to_string();
         let mut attributes = vec![("r", row_num)];
 
@@ -20361,9 +20400,9 @@ impl Worksheet {
         }
 
         if has_data {
-            xml_start_tag(self.file_writer(), "row", &attributes);
+            try_xml_start_tag(self.file_writer(), "row", &attributes)
         } else {
-            xml_empty_tag(self.file_writer(), "row", &attributes);
+            try_xml_empty_tag(self.file_writer(), "row", &attributes)
         }
     }
 
@@ -20377,7 +20416,7 @@ impl Worksheet {
         col_name: &str,
         number: f64,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         // Use the optional `zmij` or `ryu` crates to format f64 cell number
         // data as a string. Note, the the slightly faster `format_finite()`
         // buffer function is safe to use here since nan/inf numbers are
@@ -20395,11 +20434,11 @@ impl Worksheet {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}"><v>{number}</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
-            write!(writer, r#"<c r="{col_name}{row}"><v>{number}</v></c>"#).expect(XML_WRITE_ERROR);
+            write!(writer, r#"<c r="{col_name}{row}"><v>{number}</v></c>"#)?;
         }
+        Ok(())
     }
 
     // Write the <c> element for a string.
@@ -20409,20 +20448,19 @@ impl Worksheet {
         col_name: &str,
         string_index: u32,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         if xf_index > 0 {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}" t="s"><v>{string_index}</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" t="s"><v>{string_index}</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         }
+        Ok(())
     }
 
     // Write the <c> element for an inline string.
@@ -20432,7 +20470,7 @@ impl Worksheet {
         col_name: &str,
         string: &str,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         let whitespace = ['\t', '\n', ' '];
         let preserve = if string.starts_with(whitespace) || string.ends_with(whitespace) {
             " xml:space=\"preserve\""
@@ -20447,15 +20485,14 @@ impl Worksheet {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}" t="inlineStr"><is><t{preserve}>{string}</t></is></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" t="inlineStr"><is><t{preserve}>{string}</t></is></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         }
+        Ok(())
     }
 
     // Write the <c> element for an inline rich string.
@@ -20466,20 +20503,19 @@ impl Worksheet {
         col_name: &str,
         string: &str,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         if xf_index > 0 {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}" t="inlineStr"><is>{string}</is></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" t="inlineStr"><is>{string}</is></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         }
+        Ok(())
     }
 
     // Write the <c> element for a formula.
@@ -20490,7 +20526,7 @@ impl Worksheet {
         formula: &str,
         xf_index: u32,
         result: &str,
-    ) {
+    ) -> std::io::Result<()> {
         let style = if xf_index > 0 {
             format!(r#" s="{xf_index}""#)
         } else {
@@ -20530,8 +20566,8 @@ impl Worksheet {
         write!(
             writer,
             r#"<c r="{col_name}{row}"{style}{result_type}><f>{formula}</f><v>{result}</v></c>"#
-        )
-        .expect(XML_WRITE_ERROR);
+        )?;
+        Ok(())
     }
 
     // Write the <c> element for an array formula.
@@ -20545,7 +20581,7 @@ impl Worksheet {
         result: &str,
         is_dynamic: bool,
         range: &str,
-    ) {
+    ) -> std::io::Result<()> {
         let style = if xf_index > 0 {
             format!(r#" s="{xf_index}""#)
         } else {
@@ -20587,17 +20623,23 @@ impl Worksheet {
         write!(
             writer,
             r#"<c r="{col_name}{row}"{style}{result_type}{cm}><f t="array" ref="{range}">{formula}</f><v>{result}</v></c>"#
-        )
-        .expect(XML_WRITE_ERROR);
+        )?;
+        Ok(())
     }
 
     // Write the <c> element for a blank cell.
-    fn write_blank_cell<W: Write>(writer: &mut W, row: RowNum, col_name: &str, xf_index: u32) {
+    fn write_blank_cell<W: Write>(
+        writer: &mut W,
+        row: RowNum,
+        col_name: &str,
+        xf_index: u32,
+    ) -> std::io::Result<()> {
         // Write formatted blank cells and ignore unformatted blank cells (like
         // Excel does).
         if xf_index > 0 {
-            write!(writer, r#"<c r="{col_name}{row}" s="{xf_index}"/>"#).expect(XML_WRITE_ERROR);
+            write!(writer, r#"<c r="{col_name}{row}" s="{xf_index}"/>"#)?;
         }
+        Ok(())
     }
 
     // Write the <c> element for a boolean cell.
@@ -20607,22 +20649,21 @@ impl Worksheet {
         col_name: &str,
         boolean: bool,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         let boolean = i32::from(boolean);
 
         if xf_index > 0 {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}" t="b"><v>{boolean}</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" t="b"><v>{boolean}</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         }
+        Ok(())
     }
 
     // Write the <c> element for an error cell. We currently only support the
@@ -20633,20 +20674,19 @@ impl Worksheet {
         col_name: &str,
         value: u32,
         xf_index: u32,
-    ) {
+    ) -> std::io::Result<()> {
         if xf_index > 0 {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" s="{xf_index}" t="e" vm="{value}"><v>#VALUE!</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         } else {
             write!(
                 writer,
                 r#"<c r="{col_name}{row}" t="e" vm="{value}"><v>#VALUE!</v></c>"#
-            )
-            .expect(XML_WRITE_ERROR);
+            )?;
         }
+        Ok(())
     }
 
     // Write the <cols> element.

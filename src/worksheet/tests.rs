@@ -1153,10 +1153,10 @@ mod worksheet_tests {
     }
 
     #[test]
-    fn test_formulas_with_escapes() {
+    fn test_formulas_with_escapes() -> std::io::Result<()> {
         let mut writer = Cursor::new(Vec::with_capacity(2048));
 
-        Worksheet::write_formula_cell(&mut writer, 1, "A", r#""a_x0041_b""#, 0, "a_x0041_b");
+        Worksheet::write_formula_cell(&mut writer, 1, "A", r#""a_x0041_b""#, 0, "a_x0041_b")?;
         Worksheet::write_array_formula_cell(
             &mut writer,
             2,
@@ -1166,7 +1166,7 @@ mod worksheet_tests {
             "a_x0041_b",
             false,
             "A2",
-        );
+        )?;
 
         let got = xmlwriter::cursor_to_str(&writer);
         let got = xml_to_vec(got);
@@ -1179,6 +1179,8 @@ mod worksheet_tests {
         );
 
         assert_eq!(expected, got);
+
+        Ok(())
     }
 
     #[test]
