@@ -532,3 +532,253 @@ mod workbook_tests {
         assert_eq!(expected, got);
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+mod streaming_tests {
+
+    use std::collections::BTreeMap;
+    use std::io::{Cursor, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        ConditionalFormatCell, ConditionalFormatCellRule, Format, Image, Workbook, Worksheet,
+        XlsxError,
+    };
+    use pretty_assertions::assert_eq;
+
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuffer {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().map(|data| data.clone()).unwrap_or_default()
+        }
+    }
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("buffer lock poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The parts of an xlsx file, without the creation time and the used range
+    // that streaming worksheets don't write.
+    fn xlsx_parts(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, XlsxError> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(data))?;
+        let mut parts = BTreeMap::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let name = file.name()?.to_string();
+            if name == "docProps/core.xml" {
+                continue;
+            }
+            let mut content = vec![];
+            file.read_to_end(&mut content)?;
+            if name.starts_with("xl/worksheets/sheet") {
+                let xml = String::from_utf8_lossy(&content).into_owned();
+                if let Some(start) = xml.find("<dimension ") {
+                    if let Some(len) = xml[start..].find("/>") {
+                        content = format!("{}{}", &xml[..start], &xml[start + len + 2..]).into();
+                    }
+                }
+            }
+            parts.insert(name, content);
+        }
+        Ok(parts)
+    }
+
+    fn write_region(
+        worksheet: &mut Worksheet,
+        name: &str,
+        color: u32,
+        with_image: bool,
+    ) -> Result<(), XlsxError> {
+        let highlight = Format::new().set_background_color(color);
+        let bold = Format::new().set_bold();
+
+        worksheet.set_name(name)?;
+        worksheet.set_column_width(0, 14)?;
+        worksheet.set_column_format(1, &Format::new().set_num_format("0.00"))?;
+        worksheet.set_tab_color(color);
+        worksheet.set_freeze_panes(2, 0)?;
+        worksheet.merge_range(0, 0, 0, 2, name, &bold)?;
+        worksheet.write_row(1, 0, ["Id", "Amount", "Link"])?;
+        for row in 2..200 {
+            worksheet.write_row(row, 0, [f64::from(row), f64::from(row) * 1.5])?;
+            if row % 50 == 0 {
+                worksheet.write_url(row, 2, "https://www.rust-lang.org")?;
+            }
+        }
+        let rule = ConditionalFormatCell::new()
+            .set_rule(ConditionalFormatCellRule::GreaterThan(150))
+            .set_format(&highlight);
+        worksheet.add_conditional_format(2, 1, 199, 1, &rule)?;
+        worksheet.autofilter(1, 0, 199, 1)?;
+        if with_image {
+            worksheet.insert_image(2, 4, &Image::new("tests/input/images/red.png")?)?;
+        }
+        Ok(())
+    }
+
+    fn write_summary(workbook: &mut Workbook) -> Result<(), XlsxError> {
+        let summary = workbook.add_worksheet();
+        summary.set_name("Summary")?;
+        summary.write(0, 0, "Rows per region")?;
+        summary.write(1, 0, 198)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_matches_constant_memory() -> Result<(), XlsxError> {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet_with_constant_memory()?;
+        write_region(worksheet, "North", 0xFFC7CE, true)?;
+        let worksheet = workbook.add_worksheet_with_constant_memory()?;
+        write_region(worksheet, "South", 0xC6EFCE, false)?;
+        write_summary(&mut workbook)?;
+        let expected = xlsx_parts(&workbook.save_to_buffer()?)?;
+
+        let output = SharedBuffer::default();
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(output.clone())?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        write_region(worksheet, "North", 0xFFC7CE, true)?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        write_region(worksheet, "South", 0xC6EFCE, false)?;
+        write_summary(&mut workbook)?;
+        workbook.finish_streaming()?;
+        let got = xlsx_parts(&output.bytes())?;
+
+        assert_eq!(
+            expected.keys().collect::<Vec<_>>(),
+            got.keys().collect::<Vec<_>>()
+        );
+        for (name, content) in &expected {
+            assert_eq!(
+                String::from_utf8_lossy(content),
+                String::from_utf8_lossy(&got[name]),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_formats_of_earlier_standard_worksheet() -> Result<(), XlsxError> {
+        let output = SharedBuffer::default();
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(output.clone())?;
+
+        let first = workbook.add_worksheet();
+        let rule = ConditionalFormatCell::new()
+            .set_rule(ConditionalFormatCellRule::LessThan(0))
+            .set_format(Format::new().set_italic());
+        first.add_conditional_format(0, 0, 9, 0, &rule)?;
+
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        write_region(worksheet, "North", 0xFFC7CE, false)?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        write_region(worksheet, "South", 0xC6EFCE, false)?;
+
+        workbook.finish_streaming()?;
+        assert!(xlsx_parts(&output.bytes())?.contains_key("xl/worksheets/sheet3.xml"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_misuse() -> Result<(), XlsxError> {
+        let mut workbook = Workbook::new();
+        assert!(matches!(
+            workbook.add_worksheet_with_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        workbook.start_streaming(SharedBuffer::default())?;
+        assert!(matches!(
+            workbook.start_streaming(SharedBuffer::default()),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        worksheet.write(0, 0, 1)?;
+        assert!(matches!(
+            workbook.save_to_buffer(),
+            Err(XlsxError::ParameterError(_))
+        ));
+        assert!(matches!(
+            workbook.save("streaming_misuse.xlsx"),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        workbook.finish_streaming()?;
+        assert!(matches!(
+            workbook.finish_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+        assert!(matches!(
+            workbook.add_worksheet_with_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+        assert!(matches!(
+            workbook.save_to_buffer(),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        // Rows written after the worksheet was completed are ignored.
+        let worksheet = workbook.worksheet_from_index(0)?;
+        worksheet.write(5, 0, 1)?;
+        worksheet.write(6, 0, 1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_streaming_changes_after_write() -> Result<(), XlsxError> {
+        // A setting stored before the cell data, changed after the first row.
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(SharedBuffer::default())?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        worksheet.write(0, 0, 1)?;
+        worksheet.write(1, 0, 1)?;
+        worksheet.set_column_width(0, 20)?;
+        assert!(matches!(
+            workbook.finish_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        // A completed streaming worksheet that is changed afterwards.
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(SharedBuffer::default())?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        worksheet.write(0, 0, 1)?;
+        workbook.add_worksheet_with_streaming()?;
+        workbook
+            .worksheet_from_index(0)?
+            .merge_range(3, 0, 3, 2, "", &Format::new())?;
+        assert!(matches!(
+            workbook.finish_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+
+        // Another worksheet made active after the first streaming worksheet,
+        // which is the active worksheet, was written.
+        let mut workbook = Workbook::new();
+        workbook.start_streaming(SharedBuffer::default())?;
+        let worksheet = workbook.add_worksheet_with_streaming()?;
+        worksheet.write(0, 0, 1)?;
+        worksheet.write(1, 0, 1)?;
+        workbook.add_worksheet().set_active(true);
+        assert!(matches!(
+            workbook.finish_streaming(),
+            Err(XlsxError::ParameterError(_))
+        ));
+        Ok(())
+    }
+}

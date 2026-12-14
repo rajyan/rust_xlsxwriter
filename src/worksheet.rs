@@ -1361,10 +1361,33 @@ use std::mem;
 use std::sync::{Arc, Mutex, RwLock};
 use std::{cmp, fmt};
 
-#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
-pub(crate) type TempWriter = std::io::BufWriter<std::fs::File>;
-#[cfg(feature = "streaming")]
-pub(crate) type TempWriter = std::io::BufWriter<ZipSink>;
+// Where "constant memory" rows are flushed to: a temporary file, or the open
+// zip entry of a streaming worksheet.
+#[cfg(feature = "constant_memory")]
+pub(crate) enum RowWriter {
+    TempFile(std::io::BufWriter<std::fs::File>),
+    #[cfg(feature = "streaming")]
+    Stream(std::io::BufWriter<ZipSink>),
+}
+
+#[cfg(feature = "constant_memory")]
+impl Write for RowWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            RowWriter::TempFile(writer) => writer.write(buf),
+            #[cfg(feature = "streaming")]
+            RowWriter::Stream(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            RowWriter::TempFile(writer) => writer.flush(),
+            #[cfg(feature = "streaming")]
+            RowWriter::Stream(writer) => writer.flush(),
+        }
+    }
+}
 
 #[cfg(feature = "streaming")]
 pub(crate) type StreamZip =
@@ -1560,6 +1583,10 @@ pub struct Worksheet {
     pub(crate) use_constant_memory: bool,
     pub(crate) use_streaming: bool,
     pub(crate) stream_header_written: bool,
+    #[cfg(feature = "streaming")]
+    stream_header_hash: u64,
+    #[cfg(feature = "streaming")]
+    stream_tail_hash: Option<u64>,
     pub(crate) use_inline_strings: bool,
     pub(crate) current_row: RowNum,
     pub(crate) workbook_xf_indices: Arc<RwLock<HashMap<Format, u32>>>,
@@ -1681,7 +1708,7 @@ pub struct Worksheet {
     max_autofit_row: RowNum,
 
     #[cfg(feature = "constant_memory")]
-    pub(crate) file_writer: Option<TempWriter>,
+    pub(crate) file_writer: Option<RowWriter>,
 
     #[cfg(feature = "constant_memory")]
     write_ahead: BTreeMap<RowNum, BTreeMap<ColNum, CellType>>,
@@ -1929,6 +1956,10 @@ impl Worksheet {
             use_constant_memory: false,
             use_streaming: false,
             stream_header_written: false,
+            #[cfg(feature = "streaming")]
+            stream_header_hash: 0,
+            #[cfg(feature = "streaming")]
+            stream_tail_hash: None,
             use_inline_strings: false,
             has_sheet_data: false,
             current_row: 0,
@@ -16315,6 +16346,12 @@ impl Worksheet {
         if self.use_constant_memory {
             #[cfg(feature = "constant_memory")]
             {
+                #[cfg(feature = "streaming")]
+                if self.stream_tail_hash.is_some() {
+                    eprintln!("Ignoring write to row {row} of a closed streaming worksheet.");
+                    return;
+                }
+
                 // Ignore already flushed/written rows.
                 if row < self.current_row {
                     eprintln!(
@@ -18597,8 +18634,10 @@ impl Worksheet {
             self.write_ignored_errors();
         }
 
-        // Write the drawing element.
-        if !self.drawing.drawings.is_empty() {
+        // Write the drawing element. The drawing objects themselves are only
+        // prepared when saving, which can be after a streaming worksheet has
+        // been written.
+        if !self.images.is_empty() || !self.charts.is_empty() || !self.shapes.is_empty() {
             self.write_drawing();
         }
 
@@ -19810,7 +19849,7 @@ impl Worksheet {
 
     // Get the temporary file writer used for "constant memory" mode.
     #[cfg(feature = "constant_memory")]
-    pub(crate) fn file_writer(&mut self) -> &mut TempWriter {
+    pub(crate) fn file_writer(&mut self) -> &mut RowWriter {
         self.file_writer
             .as_mut()
             .expect("constant memory worksheets required a temp file")
@@ -19824,11 +19863,78 @@ impl Worksheet {
             return;
         }
         self.stream_header_written = true;
+        let header = self.assemble_stream_header();
+        let _ = self.file_writer().write_all(&header);
+        self.stream_header_hash = Self::stream_hash(&header);
+    }
+
+    #[cfg(feature = "streaming")]
+    fn stream_hash(xml: &[u8]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        xml.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[cfg(feature = "streaming")]
+    fn assemble_stream_header(&mut self) -> Vec<u8> {
         xmlwriter::reset(&mut self.writer);
         self.assemble_xml_file_start();
         let header = std::mem::take(self.writer.get_mut());
         self.writer.set_position(0);
-        let _ = self.file_writer().write_all(&header);
+        header
+    }
+
+    #[cfg(feature = "streaming")]
+    fn assemble_stream_tail(&mut self) -> Vec<u8> {
+        xmlwriter::reset(&mut self.writer);
+        self.assemble_xml_file_end();
+        let tail = std::mem::take(self.writer.get_mut());
+        self.writer.set_position(0);
+        tail
+    }
+
+    // Write the rest of a streaming worksheet into its zip entry and release
+    // the writer, so that the next zip entry can be started.
+    #[cfg(feature = "streaming")]
+    pub(crate) fn close_stream(&mut self) -> Result<(), XlsxError> {
+        self.write_stream_header();
+        self.flush_last_row();
+        let tail = self.assemble_stream_tail();
+        if let Some(mut writer) = self.file_writer.take() {
+            writer.write_all(&tail)?;
+            writer.flush()?;
+        }
+        self.stream_tail_hash = Some(Self::stream_hash(&tail));
+        Ok(())
+    }
+
+    // The XML around the cell data is written while rows are added, so check it
+    // against the fully prepared workbook. Regenerating the tail also restores
+    // the hyperlink relationships cleared by the workbook reset.
+    #[cfg(feature = "streaming")]
+    pub(crate) fn verify_stream(&mut self) -> Result<(), XlsxError> {
+        if self.stream_header_written
+            && Self::stream_hash(&self.assemble_stream_header()) != self.stream_header_hash
+        {
+            return Err(XlsxError::ParameterError(format!(
+                "settings of streaming worksheet '{}' that are written before the cell \
+                 data were changed after its first row was written",
+                self.name
+            )));
+        }
+
+        if let Some(written_tail_hash) = self.stream_tail_hash {
+            if Self::stream_hash(&self.assemble_stream_tail()) != written_tail_hash {
+                return Err(XlsxError::ParameterError(format!(
+                    "streaming worksheet '{}' was changed after the next streaming \
+                     worksheet was added",
+                    self.name
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     // Flush the last row of constant memory data, the write-ahead cache and any

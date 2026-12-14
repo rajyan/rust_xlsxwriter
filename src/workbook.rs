@@ -227,7 +227,7 @@ use zip::ZipArchive;
 #[cfg(feature = "constant_memory")]
 use tempfile::tempfile_in;
 
-#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
+#[cfg(feature = "constant_memory")]
 use std::io::BufWriter;
 
 #[cfg(feature = "constant_memory")]
@@ -372,6 +372,9 @@ pub struct Workbook {
 
     #[cfg(feature = "streaming")]
     stream_zip: Option<crate::worksheet::StreamZip>,
+
+    #[cfg(feature = "streaming")]
+    stream_finished: bool,
 }
 
 impl Default for Workbook {
@@ -471,6 +474,9 @@ impl Workbook {
 
             #[cfg(feature = "streaming")]
             stream_zip: None,
+
+            #[cfg(feature = "streaming")]
+            stream_finished: false,
         }
     }
 
@@ -1368,6 +1374,9 @@ impl Workbook {
     /// ```
     ///
     pub fn save<P: AsRef<Path>>(&mut self, path: P) -> Result<(), XlsxError> {
+        #[cfg(feature = "streaming")]
+        self.check_not_streaming()?;
+
         #[cfg(feature = "test-resave")]
         {
             // Some test code to test double/multiple saves.
@@ -2687,19 +2696,10 @@ impl Workbook {
     // worksheets. This uses the directory set by `set_tempdir()`, if any, or
     // else the default `std::env::temp_dir()` directory.
     #[cfg(feature = "constant_memory")]
-    fn new_tempfile_writer(&self) -> Result<crate::worksheet::TempWriter, XlsxError> {
-        #[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
-        {
-            let tempdir = self.tempdir.clone().unwrap_or_else(std::env::temp_dir);
-            let file = Self::create_tempfile(&tempdir)?;
-            Ok(BufWriter::new(file))
-        }
-        #[cfg(feature = "streaming")]
-        {
-            Err(XlsxError::ParameterError(
-                "temp file worksheets aren't available in this experimental build".to_string(),
-            ))
-        }
+    fn new_tempfile_writer(&self) -> Result<crate::worksheet::RowWriter, XlsxError> {
+        let tempdir = self.tempdir.clone().unwrap_or_else(std::env::temp_dir);
+        let file = Self::create_tempfile(&tempdir)?;
+        Ok(crate::worksheet::RowWriter::TempFile(BufWriter::new(file)))
     }
 
     // Create a temporary file in a directory and map any IO error to a
@@ -2792,6 +2792,9 @@ impl Workbook {
 
     // Internal function to prepare the workbook and write it to the xlsx file.
     fn save_internal<W: Write + Send>(&mut self, writer: W) -> Result<(), XlsxError> {
+        #[cfg(feature = "streaming")]
+        self.check_not_streaming()?;
+
         let package_options = self.prepare_save()?;
         self.write_package(writer, &package_options)?;
         Ok(())
@@ -4040,33 +4043,160 @@ pub enum CalculationMode {
     Partial,
 }
 
-// Experimental streaming mode.
+// Streaming mode.
 #[cfg(feature = "streaming")]
 impl Workbook {
-    /// Start writing the xlsx file to `writer` while worksheet rows are added.
-    pub fn start_streaming<W: Write + Send + 'static>(&mut self, writer: W) {
+    // The save() methods would write the streaming worksheets without their
+    // rows, which have already been written to the streaming output.
+    fn check_not_streaming(&self) -> Result<(), XlsxError> {
+        if self.stream_zip.is_some() || self.stream_finished {
+            return Err(XlsxError::ParameterError(
+                "a workbook that uses start_streaming() is saved with finish_streaming()"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start writing the workbook to `writer` while rows are added to it.
+    ///
+    /// In streaming mode the rows of the worksheets added with
+    /// [`Workbook::add_worksheet_with_streaming()`] are compressed and written
+    /// to `writer` as soon as each row is complete, so the memory used doesn't
+    /// grow with the number of rows. The rest of the file is written by
+    /// [`Workbook::finish_streaming()`], which is used instead of
+    /// [`Workbook::save()`].
+    ///
+    /// Streaming mode requires the `rust_xlsxwriter` `streaming` feature flag.
+    ///
+    /// # Parameters
+    ///
+    /// - `writer`: An object that implements the [`Write`] trait, such as a
+    ///   [`File`] or a network stream.
+    ///
+    /// # Errors
+    ///
+    /// - [`XlsxError::ParameterError`] - Streaming has already been started
+    ///   for this workbook.
+    ///
+    /// # Examples
+    ///
+    /// The following example writes two large worksheets and a summary
+    /// worksheet in streaming mode.
+    ///
+    /// ```
+    /// # // This code is available in examples/app_streaming.rs
+    /// #
+    /// use rust_xlsxwriter::{Workbook, XlsxError};
+    ///
+    /// fn main() -> Result<(), XlsxError> {
+    ///     let mut workbook = Workbook::new();
+    ///     workbook.start_streaming(std::fs::File::create("streaming.xlsx")?)?;
+    ///
+    ///     for name in ["North", "South"] {
+    ///         let worksheet = workbook.add_worksheet_with_streaming()?;
+    ///         worksheet.set_name(name)?;
+    ///
+    ///         // Settings that are written before the cell data, such as column
+    ///         // widths and freeze panes, are made before the first row.
+    ///         worksheet.set_column_width(0, 12)?;
+    ///         worksheet.set_freeze_panes(1, 0)?;
+    ///
+    ///         worksheet.write_row(0, 0, ["Id", "Amount"])?;
+    ///         for row in 1..=10_000 {
+    ///             worksheet.write_row(row, 0, [f64::from(row), f64::from(row) * 1.5])?;
+    ///         }
+    ///     }
+    ///
+    ///     // Standard worksheets are written when the workbook is finished.
+    ///     let summary = workbook.add_worksheet();
+    ///     summary.set_name("Summary")?;
+    ///     summary.write(0, 0, "Rows per region")?;
+    ///     summary.write(1, 0, 10_000)?;
+    ///
+    ///     workbook.finish_streaming()?;
+    ///
+    ///     Ok(())
+    /// }
+    /// ```
+    #[cfg_attr(docsrs, doc(cfg(feature = "streaming")))]
+    pub fn start_streaming<W: Write + Send + 'static>(
+        &mut self,
+        writer: W,
+    ) -> Result<(), XlsxError> {
+        if self.stream_zip.is_some() || self.stream_finished {
+            return Err(XlsxError::ParameterError(
+                "start_streaming() has already been called".to_string(),
+            ));
+        }
+
         let writer: Box<dyn Write + Send> = Box::new(writer);
         let zip = zip::ZipWriter::new_stream(writer);
         self.stream_zip = Some(Arc::new(Mutex::new(Some(zip))));
+
+        Ok(())
     }
 
-    /// Add a worksheet whose rows are written into the output as they are
-    /// completed. The same restrictions as "constant memory" mode apply, and
-    /// column and view settings must be made before the first row is written.
+    /// Add a worksheet whose rows are written to the output as they are
+    /// completed.
+    ///
+    /// The [`Worksheet`] returned by this method is written in the same way as
+    /// a "constant memory" worksheet, see
+    /// [`Workbook::add_worksheet_with_constant_memory()`], and has the same
+    /// [restrictions](../performance/index.html#restrictions-when-using-constant-memory-mode).
+    /// Since its XML is written to the output while rows are added, it also has
+    /// these restrictions:
+    ///
+    /// - Settings that are stored before the cell data must be made before the
+    ///   first row with data is written. These include column widths and
+    ///   formats, freeze panes, zoom, tab color, the active worksheet, autofilter
+    ///   conditions and the outline level of grouped rows.
+    /// - Adding another streaming worksheet completes the previous one, after
+    ///   which the previous worksheet can't be changed.
+    /// - If the first worksheet of the workbook is a streaming worksheet it is
+    ///   the active worksheet, and another worksheet can't be made active.
+    /// - The used range of the worksheet, the `<dimension>` element, isn't
+    ///   written. Readers that rely on it, such as `openpyxl` in read-only
+    ///   mode, report the worksheet size as unknown.
+    ///
+    /// Changes that don't match the XML that was already written are reported
+    /// as an error by [`Workbook::finish_streaming()`].
+    ///
+    /// # Errors
+    ///
+    /// - [`XlsxError::ParameterError`] - [`Workbook::start_streaming()`]
+    ///   hasn't been called, or [`Workbook::finish_streaming()`] has.
+    /// - [`XlsxError::IoError`] - Error when writing the previous streaming
+    ///   worksheet to the output.
+    /// - [`XlsxError::ZipError`] - Error when starting the worksheet in the
+    ///   output file.
+    #[cfg_attr(docsrs, doc(cfg(feature = "streaming")))]
     pub fn add_worksheet_with_streaming(&mut self) -> Result<&mut Worksheet, XlsxError> {
+        if self.stream_finished {
+            return Err(XlsxError::ParameterError(
+                "finish_streaming() has already been called".to_string(),
+            ));
+        }
         let Some(stream_zip) = self.stream_zip.clone() else {
             return Err(XlsxError::ParameterError(
                 "start_streaming() must be called first".to_string(),
             ));
         };
-        if self
+
+        // The zip entries are written one after another, so the previous
+        // streaming worksheet is completed before the next one is started.
+        if let Some(index) = self
             .worksheets
             .iter()
-            .any(|worksheet| worksheet.use_streaming)
+            .position(|worksheet| worksheet.use_streaming && worksheet.file_writer.is_some())
         {
-            return Err(XlsxError::ParameterError(
-                "only one streaming worksheet is supported".to_string(),
-            ));
+            let formats = self.worksheets[index].dxf_formats.clone();
+            let indices: Vec<u32> = formats
+                .iter()
+                .map(|format| self.format_dxf_index(format))
+                .collect();
+            self.worksheets[index].set_global_dxf_indices(&indices);
+            self.worksheets[index].close_stream()?;
         }
 
         let sheet_index = self.worksheets.iter().filter(|w| !w.is_chartsheet).count() + 1;
@@ -4075,7 +4205,7 @@ impl Workbook {
                 .lock()
                 .map_err(|_| XlsxError::ParameterError("zip writer lock poisoned".to_string()))?;
             let zip = guard.as_mut().ok_or_else(|| {
-                XlsxError::ParameterError("streaming already finished".to_string())
+                XlsxError::ParameterError("finish_streaming() has already been called".to_string())
             })?;
             zip.start_file(
                 format!("xl/worksheets/sheet{sheet_index}.xml"),
@@ -4090,9 +4220,8 @@ impl Workbook {
         worksheet.set_name(&name)?;
         self.initialize_default_format(&mut worksheet);
 
-        worksheet.file_writer = Some(std::io::BufWriter::with_capacity(
-            64 * 1024,
-            crate::worksheet::ZipSink(stream_zip),
+        worksheet.file_writer = Some(crate::worksheet::RowWriter::Stream(
+            std::io::BufWriter::with_capacity(64 * 1024, crate::worksheet::ZipSink(stream_zip)),
         ));
         worksheet.use_inline_strings = true;
         worksheet.use_constant_memory = true;
@@ -4112,26 +4241,55 @@ impl Workbook {
         Ok(worksheet)
     }
 
-    /// Finish the streaming worksheet and write the rest of the xlsx file.
+    /// Finish a streaming workbook and write the rest of the file.
+    ///
+    /// This completes the last streaming worksheet and writes the standard
+    /// worksheets and the other parts of the xlsx file to the writer passed to
+    /// [`Workbook::start_streaming()`].
+    ///
+    /// The rows of the streaming worksheets have already been written when
+    /// this is called, so if it returns an error the output is incomplete and
+    /// should be discarded.
+    ///
+    /// # Errors
+    ///
+    /// - [`XlsxError::ParameterError`] - [`Workbook::start_streaming()`]
+    ///   hasn't been called, this method has already been called, or a
+    ///   streaming worksheet was changed in a way that doesn't match the XML
+    ///   that was already written, see
+    ///   [`Workbook::add_worksheet_with_streaming()`].
+    /// - The errors that [`Workbook::save()`] returns for the workbook data.
+    /// - [`XlsxError::IoError`] - Error when writing to the output.
+    /// - [`XlsxError::ZipError`] - Error when creating the output file.
+    #[cfg_attr(docsrs, doc(cfg(feature = "streaming")))]
     pub fn finish_streaming(&mut self) -> Result<(), XlsxError> {
+        if self.stream_finished {
+            return Err(XlsxError::ParameterError(
+                "finish_streaming() has already been called".to_string(),
+            ));
+        }
         let stream_zip = self.stream_zip.take().ok_or_else(|| {
             XlsxError::ParameterError("start_streaming() must be called first".to_string())
         })?;
+        self.stream_finished = true;
+
         let package_options = self.prepare_save()?;
 
-        for worksheet in &mut self.worksheets {
+        let active_tab = usize::from(self.active_tab);
+        for (index, worksheet) in self.worksheets.iter_mut().enumerate() {
             if !worksheet.use_streaming {
                 continue;
             }
-            worksheet.write_stream_header();
-            worksheet.flush_last_row();
-            xmlwriter::reset(&mut worksheet.writer);
-            worksheet.assemble_xml_file_end();
-            let tail = std::mem::take(worksheet.writer.get_mut());
-            worksheet.writer.set_position(0);
-            if let Some(mut sink) = worksheet.file_writer.take() {
-                sink.write_all(&tail)?;
-                sink.flush()?;
+            if worksheet.stream_header_written && worksheet.active && index != active_tab {
+                return Err(XlsxError::ParameterError(format!(
+                    "streaming worksheet '{}' was written as the active worksheet, \
+                     so another worksheet can't be made active",
+                    worksheet.name
+                )));
+            }
+            worksheet.verify_stream()?;
+            if worksheet.file_writer.is_some() {
+                worksheet.close_stream()?;
             }
         }
 
@@ -4139,7 +4297,9 @@ impl Workbook {
             .lock()
             .map_err(|_| XlsxError::ParameterError("zip writer lock poisoned".to_string()))?
             .take()
-            .ok_or_else(|| XlsxError::ParameterError("streaming already finished".to_string()))?;
+            .ok_or_else(|| {
+                XlsxError::ParameterError("finish_streaming() has already been called".to_string())
+            })?;
         let packager = Packager::from_zip(zip, self.use_large_file, self.zip_compression_level);
         packager.assemble_file(self, &package_options)?;
 

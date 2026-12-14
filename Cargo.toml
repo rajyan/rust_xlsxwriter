@@ -422,6 +422,11 @@ name = "doc_workbook_set_tempdir"
 path = "examples/doc_workbook_set_tempdir.rs"
 required-features = ["constant_memory"]
 
+[[example]]
+name = "app_streaming"
+path = "examples/app_streaming.rs"
+required-features = ["streaming"]
+
 
 # Workaround to display feature specific docs.
 [package.metadata.docs.rs]

@@ -43,7 +43,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 
-#[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
+#[cfg(feature = "constant_memory")]
 use std::io::{BufReader, Seek};
 
 use std::sync::{Arc, Mutex};
@@ -519,12 +519,14 @@ impl<W: Write + Send> Packager<W> {
                 // We also need to flush the last remaining row.
                 worksheet.flush_last_row();
 
-                #[cfg(all(feature = "constant_memory", not(feature = "streaming")))]
-                {
-                    let file_writer = worksheet.file_writer();
-                    file_writer.rewind().unwrap();
-                    let mut reader = BufReader::new(file_writer.get_ref());
-                    std::io::copy(&mut reader, &mut self.zip)?;
+                match worksheet.file_writer() {
+                    crate::worksheet::RowWriter::TempFile(file_writer) => {
+                        file_writer.rewind().unwrap();
+                        let mut reader = BufReader::new(file_writer.get_ref());
+                        std::io::copy(&mut reader, &mut self.zip)?;
+                    }
+                    #[cfg(feature = "streaming")]
+                    crate::worksheet::RowWriter::Stream(_) => {}
                 }
             }
 
