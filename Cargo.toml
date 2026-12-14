@@ -59,6 +59,10 @@ jiff = ["dep:jiff"]
 # to a minimum when writing large files.
 constant_memory = ["dep:tempfile"]
 
+# `stream_xml`: Experimental. Write the worksheet and shared strings XML into
+# the xlsx file in chunks while saving, to lower peak memory use.
+stream_xml = []
+
 # `enhanced_autofit`: This features provides autofit support for formatted
 # numbers via the `ssfmt` crate.
 enhanced_autofit = ["dep:ssfmt"]

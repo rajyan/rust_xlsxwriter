@@ -136,7 +136,9 @@ impl<W: Write + Send> Packager<W> {
         #[cfg(not(target_arch = "wasm32"))]
         thread::scope(|scope| {
             for worksheet in &mut workbook.worksheets {
-                if !worksheet.use_constant_memory {
+                if !worksheet.use_constant_memory
+                    && (cfg!(not(feature = "stream_xml")) || worksheet.is_chartsheet)
+                {
                     scope.spawn(|| {
                         worksheet.assemble_xml_file();
                     });
@@ -147,7 +149,9 @@ impl<W: Write + Send> Packager<W> {
         // For wasm targets  we don't use threading.
         #[cfg(target_arch = "wasm32")]
         for worksheet in &mut workbook.worksheets {
-            if !worksheet.use_constant_memory {
+            if !worksheet.use_constant_memory
+                && (cfg!(not(feature = "stream_xml")) || worksheet.is_chartsheet)
+            {
                 worksheet.assemble_xml_file();
             }
         }
@@ -510,7 +514,10 @@ impl<W: Write + Send> Packager<W> {
             self.zip.write_all(worksheet.writer.get_ref())?;
         } else {
             // Non "constant memory" mode is all in memory.
+            #[cfg(not(feature = "stream_xml"))]
             self.zip.write_all(worksheet.writer.get_ref())?;
+            #[cfg(feature = "stream_xml")]
+            worksheet.assemble_xml_file_to(&mut self.zip)?;
         }
 
         Ok(())
@@ -695,8 +702,13 @@ impl<W: Write + Send> Packager<W> {
         self.zip
             .start_file("xl/sharedStrings.xml", self.zip_options)?;
 
-        shared_strings.assemble_xml_file(string_table);
-        self.zip.write_all(shared_strings.writer.get_ref())?;
+        #[cfg(not(feature = "stream_xml"))]
+        {
+            shared_strings.assemble_xml_file(string_table);
+            self.zip.write_all(shared_strings.writer.get_ref())?;
+        }
+        #[cfg(feature = "stream_xml")]
+        shared_strings.assemble_xml_file_to(string_table, &mut self.zip)?;
 
         Ok(())
     }

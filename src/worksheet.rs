@@ -18441,10 +18441,21 @@ impl Worksheet {
         self.assemble_xml_file_start();
 
         // Write the sheetData data.
-        self.write_data_table();
+        let _ = self.write_data_table(None);
 
         // Write worksheet after <sheetData>
         self.assemble_xml_file_end();
+    }
+
+    #[cfg(feature = "stream_xml")]
+    pub(crate) fn assemble_xml_file_to(&mut self, out: &mut dyn Write) -> std::io::Result<()> {
+        xmlwriter::reset(&mut self.writer);
+        self.assemble_xml_file_start();
+        self.write_data_table(Some(&mut *out))?;
+        self.assemble_xml_file_end();
+        out.write_all(self.writer.get_ref())?;
+        self.writer = Cursor::new(Vec::new());
+        Ok(())
     }
 
     // Assemble and write the XML file up to the <sheetData> section.
@@ -19607,7 +19618,7 @@ impl Worksheet {
 
     // Write out all the row and cell data in the worksheet data table.
     #[allow(clippy::too_many_lines)]
-    fn write_data_table(&mut self) {
+    fn write_data_table(&mut self, mut out: Option<&mut dyn Write>) -> std::io::Result<()> {
         let spans = self.calculate_spans();
         let mut col_names = HashMap::new();
 
@@ -19619,6 +19630,12 @@ impl Worksheet {
         mem::swap(&mut temp_changed_rows, &mut self.changed_rows);
 
         for row_num in self.dimensions.first_row..=self.dimensions.last_row {
+            if let Some(out) = out.as_mut() {
+                if self.writer.get_ref().len() >= 1 << 20 {
+                    out.write_all(self.writer.get_ref())?;
+                    xmlwriter::reset(&mut self.writer);
+                }
+            }
             let span_index = row_num / 16;
             let span = spans.get(&span_index).map(AsRef::as_ref);
 
@@ -19763,6 +19780,7 @@ impl Worksheet {
         // Swap back in data.
         mem::swap(&mut temp_table, &mut self.data_table);
         mem::swap(&mut temp_changed_rows, &mut self.changed_rows);
+        Ok(())
     }
 
     // Get the temporary file writer used for "constant memory" mode.

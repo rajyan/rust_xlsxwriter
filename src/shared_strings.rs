@@ -43,10 +43,23 @@ impl SharedStrings {
         self.write_sst(&string_table);
 
         // Write the <sst> strings.
-        self.write_sst_strings(&string_table);
+        let _ = self.write_sst_strings(&string_table, None);
 
         // Close the <sst> tag.
         xml_end_tag(&mut self.writer, "sst");
+    }
+
+    #[cfg(feature = "stream_xml")]
+    pub(crate) fn assemble_xml_file_to(
+        &mut self,
+        string_table: Arc<Mutex<SharedStringsTable>>,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        xml_declaration(&mut self.writer);
+        self.write_sst(&string_table);
+        self.write_sst_strings(&string_table, Some(&mut *out))?;
+        xml_end_tag(&mut self.writer, "sst");
+        out.write_all(self.writer.get_ref())
     }
 
     // Write the <sst> element.
@@ -62,7 +75,11 @@ impl SharedStrings {
     }
 
     // Write the <sst> string elements.
-    fn write_sst_strings(&mut self, string_table: &Arc<Mutex<SharedStringsTable>>) {
+    fn write_sst_strings(
+        &mut self,
+        string_table: &Arc<Mutex<SharedStringsTable>>,
+        mut out: Option<&mut dyn std::io::Write>,
+    ) -> std::io::Result<()> {
         let string_table = string_table.lock().unwrap();
 
         let plain_strings = string_table.strings.iter().map(|(s, i)| (s, *i, false));
@@ -73,6 +90,12 @@ impl SharedStrings {
         let whitespace = ['\t', '\n', ' '];
 
         for (string, _, is_rich_string) in insertion_order_strings {
+            if let Some(out) = out.as_mut() {
+                if self.writer.get_ref().len() >= 1 << 20 {
+                    out.write_all(self.writer.get_ref())?;
+                    crate::xmlwriter::reset(&mut self.writer);
+                }
+            }
             let preserve_whitespace =
                 string.starts_with(whitespace) || string.ends_with(whitespace);
 
@@ -82,5 +105,6 @@ impl SharedStrings {
                 xml_si_element(&mut self.writer, string, preserve_whitespace);
             }
         }
+        Ok(())
     }
 }
