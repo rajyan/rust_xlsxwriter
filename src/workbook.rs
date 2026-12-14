@@ -4097,6 +4097,9 @@ impl Workbook {
         worksheet.use_inline_strings = true;
         worksheet.use_constant_memory = true;
         worksheet.use_streaming = true;
+        if self.is_xlsm_file {
+            worksheet.vba_codename = Some(format!("Sheet{}", self.worksheets.len() + 1));
+        }
         worksheet.workbook_xf_indices = Arc::clone(&self.xf_indices);
         worksheet.has_workbook_global_xfs = true;
         if self.worksheets.is_empty() {

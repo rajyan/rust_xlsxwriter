@@ -9641,7 +9641,7 @@ impl Worksheet {
 
         // Check for extended Excel 2010 data bars/icons.
         if conditional_format.has_x14_extensions() {
-            self.use_x14_extensions = true;
+            self.enable_x14_extensions();
             self.has_x14_conditional_formats = true;
         }
 
@@ -9926,7 +9926,7 @@ impl Worksheet {
         self.sparklines.push(sparkline);
 
         // Set some global worksheet flags.
-        self.use_x14_extensions = true;
+        self.enable_x14_extensions();
         self.has_sparklines = true;
 
         Ok(self)
@@ -10083,7 +10083,7 @@ impl Worksheet {
         self.sparklines.push(sparkline);
 
         // Set some global worksheet flags.
-        self.use_x14_extensions = true;
+        self.enable_x14_extensions();
         self.has_sparklines = true;
 
         Ok(self)
@@ -16936,8 +16936,20 @@ impl Worksheet {
     /// `enable` - Turn the property on/off. It is off by default.
     ///
     pub fn use_x14_extensions(&mut self, enable: bool) -> &mut Worksheet {
-        self.use_x14_extensions = enable;
+        if enable {
+            self.enable_x14_extensions();
+        } else {
+            self.use_x14_extensions = false;
+        }
         self
+    }
+
+    // The root element of a streaming worksheet is written before its first
+    // row, so the x14ac namespace can only be declared until then.
+    fn enable_x14_extensions(&mut self) {
+        if !self.stream_header_written {
+            self.use_x14_extensions = true;
+        }
     }
 
     /// Get the local instance DXF id for a format.
