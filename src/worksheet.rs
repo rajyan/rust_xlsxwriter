@@ -19890,8 +19890,14 @@ impl Worksheet {
     #[allow(clippy::too_many_lines)]
     #[cfg(feature = "constant_memory")]
     fn flush_data_row(&mut self, next_row: RowNum) {
+        // Write the worksheet header just before the first row with content,
+        // so that an empty leading row doesn't close <sheetData>.
         #[cfg(feature = "streaming")]
-        self.write_stream_header();
+        if self.data_table.contains_key(&self.current_row)
+            || self.changed_rows.contains_key(&self.current_row)
+        {
+            self.write_stream_header();
+        }
 
         let current_row = self.current_row;
 
